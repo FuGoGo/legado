@@ -3,19 +3,32 @@ name: Clean Build (no Firebase/GMS)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          # versionCode 由 git rev-list 计算，浅克隆会回退到 30000
+          fetch-depth: 0
 
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.4.0
+
       - name: Build clean release
-        run: ./gradlew :app:assembleAppRelease -PcleanTelemetry=true --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleAppRelease -PcleanTelemetry=true --no-daemon
 
       - name: Sign APK
         env:
@@ -40,7 +53,26 @@ jobs:
           "$BT/apksigner" verify --print-certs legado-clean.apk
           sha256sum legado-clean.apk
 
-      - uses: actions/upload-artifact@v4
+      - name: Verify clean build
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          BADGING=$("$BT/aapt2" dump badging legado-clean.apk)
+          echo "$BADGING" | grep '^package:'
+          VERSION_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -le 30000 ]; then
+            echo "versionCode 回退到 $VERSION_CODE，检查 checkout fetch-depth" >&2
+            exit 1
+          fi
+          for CLASS in 'Lcom/google/firebase/' 'Lcom/google/android/gms/'; do
+            if unzip -p legado-clean.apk 'classes*.dex' | grep -a -q "$CLASS"; then
+              echo "APK 仍包含 $CLASS" >&2
+              exit 1
+            fi
+          done
+          echo "versionCode=$VERSION_CODE，Firebase/GMS 已剔除"
+
+      - uses: actions/upload-artifact@v7
         with:
           name: legado-clean-apk
           path: legado-clean.apk
